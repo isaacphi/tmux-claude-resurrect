@@ -306,7 +306,7 @@ pane_already_running() {
     # Walk direct children and check their cmdline for codex (node wrapper)
     local child_pid child_cmd
     for child_pid in $(pgrep -P "$pane_pid" 2>/dev/null); do
-        child_cmd=$(tr '\0' ' ' < "/proc/$child_pid/cmdline" 2>/dev/null) || continue
+        child_cmd=$(tr '\0' ' ' < "/proc/$child_pid/cmdline" 2>/dev/null || ps -p "$child_pid" -o command= 2>/dev/null) || continue
         case "$child_cmd" in
             *codex*) return 0 ;;
         esac

@@ -30,12 +30,48 @@ RESURRECT_DIR = HOME / ".tmux" / "resurrect"
 MAX_SNAPSHOTS = 100
 MAX_PANE_CACHE_AGE = 7 * 24 * 60 * 60  # seconds
 
+# Linux exposes the process tree under /proc; macOS/BSD do not. When absent we
+# fall back to `ps`/`lsof`, which are slower but portable.
+HAS_PROC = os.path.isdir("/proc")
+
+
+def _read_proc_table_ps():
+    """No-/proc (macOS/BSD) fallback for read_proc_table() built from `ps`."""
+    proc = {}
+    children = {}
+    try:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,comm="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return proc, children
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid_s, ppid_s, comm = parts
+        try:
+            pid, ppid = int(pid_s), int(ppid_s)
+        except ValueError:
+            continue
+        # Match the /proc comm semantics: bare executable name. ps reports
+        # argv[0] — often a full path, login shells prefixed with "-".
+        comm = os.path.basename(comm).lstrip("-")
+        proc[pid] = (ppid, comm)
+        children.setdefault(ppid, []).append(pid)
+    return proc, children
+
 
 def read_proc_table():
     """Single /proc walk → (proc_by_pid, children_by_ppid).
     proc_by_pid:    {pid: (ppid, comm)}
     children_by_pp: {ppid: [pids]}
     """
+    if not HAS_PROC:
+        return _read_proc_table_ps()
     proc = {}
     children = {}
     try:
@@ -72,7 +108,22 @@ def read_proc_table():
     return proc, children
 
 
+def _read_cmdline_ps(pid):
+    """No-/proc fallback for read_cmdline()."""
+    try:
+        return subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return ""
+
+
 def read_cmdline(pid):
+    if not HAS_PROC:
+        return _read_cmdline_ps(pid)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return f.read().decode("utf-8", errors="replace").replace("\0", " ").rstrip()
@@ -96,8 +147,28 @@ def find_codex_pid(pane_pid, proc_by_pid, children):
     return None
 
 
+def _find_codex_session_id_lsof(pid):
+    """No-/proc fallback for find_codex_session_id() via `lsof`."""
+    marker = "/.codex/sessions/"
+    try:
+        out = subprocess.run(
+            ["lsof", "-p", str(pid), "-Fn"],
+            capture_output=True,
+            text=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        # lsof -F output: name fields are prefixed with 'n'.
+        if line.startswith("n") and marker in line:
+            return line[1:].split(marker, 1)[1].split("/", 1)[0]
+    return ""
+
+
 def find_codex_session_id(pid):
     """Look at the codex process's open fds for ~/.codex/sessions/<id>/..."""
+    if not HAS_PROC:
+        return _find_codex_session_id_lsof(pid)
     fd_dir = f"/proc/{pid}/fd"
     try:
         fds = os.listdir(fd_dir)
