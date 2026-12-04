@@ -62,6 +62,10 @@ Add a `SessionStart` hook to `~/.claude/settings.json`:
 
 > **Note:** If you installed from a local path instead of TPM, adjust the command path accordingly.
 
+## pi sessions
+
+[pi](https://pi.dev) panes are restored too, including `pi-sandbox` panes (relaunched with the same sandbox options). This needs a pi extension that writes `.tmux-pane-<N>.json` next to the session file on `session_start`; see `extensions/tmux-resurrect` in `isaacphi/pi-config`. Restore runs `pi --session <file>`.
+
 ## Configuration
 
 | Option | Default | Description |

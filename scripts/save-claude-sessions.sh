@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tmux-resurrect post-save hook — creates timestamped snapshots of Claude
-and Codex sessions paired with their live structural addresses.
+"""tmux-resurrect post-save hook — creates timestamped snapshots of Claude,
+pi and Codex sessions paired with their live structural addresses.
 
 PERFORMANCE: previously this was a bash script that ran `pgrep -P` 2-3x
 per pane to detect Claude/Codex children. At 70 panes that meant 140-210
@@ -17,6 +17,7 @@ same fingerprint dedup.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -29,6 +30,7 @@ SNAPSHOTS_DIR = CACHE_DIR / "snapshots"
 RESURRECT_DIR = HOME / ".tmux" / "resurrect"
 MAX_SNAPSHOTS = 100
 MAX_PANE_CACHE_AGE = 7 * 24 * 60 * 60  # seconds
+PI_SESSIONS_DIR = HOME / ".pi" / "agent" / "sessions"
 
 # Linux exposes the process tree under /proc; macOS/BSD do not. When absent we
 # fall back to `ps`/`lsof`, which are slower but portable.
@@ -185,6 +187,73 @@ def find_codex_session_id(pid):
     return ""
 
 
+def read_argv(pid):
+    """argv as a list (Linux only; pi detection is skipped without /proc)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode("utf-8", errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def find_pi_launcher(pane_pid, proc_by_pid, children):
+    """Return the shell command that started pi in this pane, or None.
+
+    Plain pi shows up as comm "pi". pi-sandbox is a Python script (comm
+    "pi-sandbox") with pi hidden inside bwrap; its own options (before `--`)
+    are kept so restore re-creates the same sandbox, and pi's arguments are
+    dropped because restore passes `--session` itself.
+    """
+    for pid in [pane_pid] + children.get(pane_pid, []):
+        comm = proc_by_pid.get(pid, (None, ""))[1]
+        if comm == "pi":
+            return "pi"
+        if comm == "pi-sandbox":
+            argv = read_argv(pid)
+            idx = next(
+                (i for i, a in enumerate(argv) if os.path.basename(a) == "pi-sandbox"),
+                None,
+            )
+            if idx is None:
+                continue
+            own = argv[idx + 1 :]
+            if "--" in own:
+                own = own[: own.index("--")]
+            if "--exec" in own:
+                return None  # a shell in the sandbox, not pi
+            return " ".join(["pi-sandbox"] + [shlex.quote(a) for a in own])
+    return None
+
+
+def read_pi_marker(pane_number, server_pid):
+    """Newest marker the pi tmux-resurrect extension wrote for this pane under
+    the current tmux server (pane ids are reused across server restarts)."""
+    best = None
+    for path in PI_SESSIONS_DIR.glob(f"*/.tmux-pane-{pane_number}.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("tmux_server_pid") != server_pid:
+            continue
+        if best is None or data.get("timestamp", 0) > best.get("timestamp", 0):
+            best = data
+    return best
+
+
+def tmux_server_pid():
+    try:
+        out = subprocess.run(
+            ["tmux", "display-message", "-p", "#{pid}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        return int(out)
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
+        return None
+
+
 def read_grouped_leaders(resurrect_file_basename):
     """Map clone_session_name → leader_session_name from the paired resurrect
     file's grouped_session lines.
@@ -282,6 +351,7 @@ def main():
     now = time.time()
     paired = paired_resurrect_file()
     group_leaders = read_grouped_leaders(paired)
+    server_pid = tmux_server_pid()
     sessions = []
 
     for pane_pid, pane_id, pane_cmd, addr, cwd in list_panes(group_leaders):
@@ -310,6 +380,30 @@ def main():
             pane_data["structural_address"] = addr
             pane_data["type"] = "claude"
             sessions.append(pane_data)
+            continue
+
+        # ---- pi detection ----
+        pi_launcher = find_pi_launcher(pane_pid, proc_by_pid, children)
+        if pi_launcher:
+            marker = read_pi_marker(pane_number, server_pid)
+            if marker is None:
+                print(
+                    f"tmux-claude-resurrect: WARNING: pi in pane %{pane_number} has no marker file",
+                    file=sys.stderr,
+                )
+                continue
+            sessions.append(
+                {
+                    "type": "pi",
+                    "structural_address": addr,
+                    "cwd": marker.get("cwd") or cwd,
+                    "command": pi_launcher,
+                    "session_id": marker.get("session_id", ""),
+                    "transcript_path": marker.get("session_file", ""),
+                    "pane_id": pane_number,
+                    "timestamp": marker.get("timestamp", now),
+                }
+            )
             continue
 
         # ---- Codex detection ----

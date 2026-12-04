@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restores Claude and Codex sessions from a snapshot.
+# Restores Claude, pi and Codex sessions from a snapshot.
 # Called by tmux-resurrect post-restore hook (auto) or by the picker (manual).
 #
 # Strategy:
@@ -295,14 +295,16 @@ pane_already_running() {
     local pane_cmd
     pane_cmd=$(tmux display-message -t "$address" -p '#{pane_current_command}' 2>/dev/null || echo "")
     case "$pane_cmd" in
-        claude|codex) return 0 ;;
+        claude|codex|pi|pi-sandbox) return 0 ;;
     esac
     local pane_pid
     pane_pid=$(tmux display-message -t "$address" -p '#{pane_pid}' 2>/dev/null || echo "")
     [ -z "$pane_pid" ] && return 1
-    # Direct children: match claude/codex
+    # Direct children: match claude/codex/pi
     if pgrep -P "$pane_pid" -x "claude" >/dev/null 2>&1; then return 0; fi
     if pgrep -P "$pane_pid" -x "codex" >/dev/null 2>&1; then return 0; fi
+    if pgrep -P "$pane_pid" -x "pi" >/dev/null 2>&1; then return 0; fi
+    if pgrep -P "$pane_pid" -x "pi-sandbox" >/dev/null 2>&1; then return 0; fi
     # Walk direct children and check their cmdline for codex (node wrapper)
     local child_pid child_cmd
     for child_pid in $(pgrep -P "$pane_pid" 2>/dev/null); do
@@ -380,6 +382,21 @@ for s in snapshot.get('sessions', []):
             cmd="$command"
         else
             continue
+        fi
+        restore_dir="$cwd"
+
+    elif [ "$entry_type" = "pi" ]; then
+        # $command is the launcher saved from the pane: `pi`, or `pi-sandbox`
+        # with its own options. A session that never got a message has no
+        # file yet, so start a fresh one in the same place.
+        [ -z "$command" ] && continue
+        if [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
+            case "$command" in
+                pi-sandbox*) cmd="$command -- --session $(printf '%q' "$transcript_path")" ;;
+                *) cmd="$command --session $(printf '%q' "$transcript_path")" ;;
+            esac
+        else
+            cmd="$command"
         fi
         restore_dir="$cwd"
     else
