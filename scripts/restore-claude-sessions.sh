@@ -8,12 +8,17 @@
 #      windows, and pane splits from the tmux-resurrect state file. This makes
 #      us robust to tmux-resurrect failing to restore multi-pane layouts.
 #   3. For each snapshot entry, use `tmux respawn-pane -k` to atomically replace
-#      the pane's default shell with `claude --resume <id>` / codex. No
-#      send-keys, no shell-prompt race, no magic sleeps.
+#      the pane's default shell with `claude --resume <id>` / codex / pi, run
+#      through an interactive shell. No send-keys, no shell-prompt race, no
+#      magic sleeps. Decisions are appended to
+#      ~/.cache/tmux-claude-resurrect/restore-log.
 #
 # Usage: restore-claude-sessions.sh [snapshot-file]
 
 set -euo pipefail
+
+LOG_FILE="${HOME}/.cache/tmux-claude-resurrect/restore-log"
+log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG_FILE" 2>/dev/null || true; }
 
 snapshot_file="${1:-}"
 
@@ -58,8 +63,10 @@ sys.exit(1)
 fi
 
 if [ -z "$snapshot_file" ] || [ ! -f "$snapshot_file" ]; then
+    log "no snapshot to restore"
     exit 0
 fi
+log "restore start snapshot=$(basename "$snapshot_file")"
 
 # ----------------------------------------------------------------------------
 # Phase 1: ensure snapshot structural_addresses exist in tmux
@@ -344,18 +351,23 @@ for s in snapshot.get('sessions', []):
     win_part="${wp_part%%.*}"
     pidx_part="${wp_part##*.}"
     resolved_sess="$(resolve_leader "$sess_part")"
-    [ -z "$resolved_sess" ] && continue
+    if [ -z "$resolved_sess" ]; then
+        log "skip $entry_type $address: session '$sess_part' not resolvable"
+        continue
+    fi
     address="${resolved_sess}:${win_part}.${pidx_part}"
 
     # Pane must exist at the exact index (Phase 1 should have created it).
     # Use list-panes because display-message -t sess:W.P silently falls back
     # to the nearest pane when P doesn't exist.
     if ! tmux list-panes -t "${resolved_sess}:${win_part}" -F '#{pane_index}' 2>/dev/null | grep -qx "$pidx_part"; then
+        log "skip $entry_type $address: pane does not exist"
         continue
     fi
 
     # Skip if the target process is already running
     if pane_already_running "$address"; then
+        log "skip $entry_type $address: already running"
         continue
     fi
 
@@ -365,6 +377,7 @@ for s in snapshot.get('sessions', []):
 
     if [ "$entry_type" = "claude" ]; then
         if [ -n "$transcript_path" ] && [ ! -f "$transcript_path" ]; then
+            log "skip claude $address: transcript missing $transcript_path"
             continue
         fi
         cmd="claude --resume $session_id"
@@ -405,9 +418,20 @@ for s in snapshot.get('sessions', []):
 
     [ ! -d "$restore_dir" ] && restore_dir="$HOME"
 
+    # This hook runs with the tmux server's environment, and the new pane gets
+    # that PATH. Tools set up only by interactive shell config are missing there
+    # (e.g. node from `mise activate`: pi exits 127 and the pane closes). So run
+    # the command through an interactive shell, like a typed command. `exec`
+    # keeps it a direct child of the pane, which save and pane_already_running
+    # rely on.
+    pane_shell="$(tmux show-option -gv default-shell 2>/dev/null || true)"
+    [ -z "$pane_shell" ] && pane_shell="/bin/sh"
+    resume_cmd="$pane_shell -ic $(printf '%q' "exec $cmd")"
+
     # Atomic replacement: kill the pane's current process and spawn the resume
-    # command directly. No shell, no prompt race, no send-keys.
-    tmux respawn-pane -k -t "$address" -c "$restore_dir" "$cmd" 2>/dev/null || true
+    # command. No prompt race, no send-keys.
+    log "respawn $entry_type $address in $restore_dir: $cmd"
+    tmux respawn-pane -k -t "$address" -c "$restore_dir" "$resume_cmd" 2>/dev/null || log "respawn FAILED $address"
 done
 
 # ----------------------------------------------------------------------------

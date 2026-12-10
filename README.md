@@ -66,6 +66,8 @@ Add a `SessionStart` hook to `~/.claude/settings.json`:
 
 [pi](https://pi.dev) panes are restored too, including `pi-sandbox` panes (relaunched with the same sandbox options). This needs a pi extension that writes `.tmux-pane-<N>.json` next to the session file on `session_start`; see `extensions/tmux-resurrect` in `isaacphi/pi-config`. Restore runs `pi --session <file>`.
 
+All resume commands run as `$SHELL -ic 'exec <command>'`, so they get the same environment as a typed command (for example `node` from `mise activate`). Restore decisions are logged to `~/.cache/tmux-claude-resurrect/restore-log`.
+
 ## Configuration
 
 | Option | Default | Description |
